@@ -1,0 +1,960 @@
+diff --git a/engine/include/strata/artifact/gguf_reader.hpp b/engine/include/strata/artifact/gguf_reader.hpp
+index d1920b82f..9c2d9ff35 100644
+--- a/engine/include/strata/artifact/gguf_reader.hpp
++++ b/engine/include/strata/artifact/gguf_reader.hpp
+@@ -3,6 +3,7 @@
+ // code with no state to hide, and a header-only split cannot introduce a duplicate-symbol or
+ // missing-declaration bug in code that is already validated.
+ #pragma once
++#include <cstdlib>
+ // src/artifact/gguf_reader.cpp - P1.S2: GGUF v3 reader, mmap, no ggml dependency.
+ //
+ // The C++ counterpart of tools/gguf_reader.py, which has been the reference since P0.S6 (written
+@@ -414,6 +415,8 @@ public:
+     GgufFile& operator=(const GgufFile&) = delete;
+ 
+     const std::vector<TensorInfo>& tensors() const { return tensors_; }
++    /// qwen4-35b fork: the tensors the file declares (tensors() also lists split_fused_qwen4's views)
++    size_t file_tensor_count() const { return n_file_tensors_; }
+     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
+     uint32_t version() const { return version_; }
+     uint64_t data_start() const { return data_start_; }
+@@ -544,6 +547,8 @@ private:
+             t.offset = c.read<uint64_t>();
+             tensors_.push_back(std::move(t));
+         }
++        n_file_tensors_ = tensors_.size();
++        split_fused_qwen4();
+         uint64_t align = 32;
+         if (const MetaValue* a = get("general.alignment"))
+             if (a->u) align = a->u;
+@@ -559,6 +564,58 @@ private:
+         }
+     }
+ 
++    // qwen4-35b fork: Qwen4-35B-A3B GGUFs fuse each GDN layer's qkv and output-gate projections into one matrix,
++    // blk.N.attn_qkv_gate.weight = [attn_qkv rows | attn_gate rows] (llama.cpp qwen4exp: create_merged(ATTN_QKV_GATE,
++    // ATTN_QKV, ATTN_GATE), the gate is the last ssm.inner_size rows).  Flash-Next files carry the two separately and
++    // every consumer here looks them up by name, so list them as views: same type, the rows split, the gate's offset
++    // advanced by whole quantized rows (a row of any ggml block format is self-contained).
++    static uint64_t fused_row_bytes(uint32_t type, uint64_t ne0) {
++        struct B { uint32_t type, elems, bytes; };
++        static const B blocks[] = {{0, 1, 4}, {1, 1, 2}, {30, 1, 2}, {2, 32, 18}, {6, 32, 22}, {8, 32, 34}, {10, 256, 84},
++            {11, 256, 110}, {12, 256, 144}, {13, 256, 176}, {14, 256, 210}, {16, 256, 66}, {17, 256, 74},
++            {18, 256, 98}, {19, 256, 50}, {20, 32, 18}, {21, 256, 110}, {22, 256, 82}, {23, 256, 136}, {29, 256, 56}};
++        for (const B& b : blocks)
++            if (b.type == type) return ne0 % b.elems ? 0 : ne0 / b.elems * b.bytes;
++        return 0;
++    }
++    void split_fused_qwen4() {
++        const MetaValue* arch = get("general.architecture");
++        if (!arch || arch->s != "qwen4exp") return;
++        const MetaValue* vd = get("qwen4exp.ssm.inner_size");
++        // An in-file MTP block after the trunk (Unsloth: blk.40 of block_count 41) is not part of the trunk the engine
++        // runs (its own --mtp drafter reads a sidecar): hide its tensors, so no loader expects them in the pack.
++        const MetaValue* nl = get("qwen4exp.block_count");
++        const MetaValue* nm = get("qwen4exp.nextn_predict_layers");
++        if (nl && nm && nm->u > 0 && nm->u < nl->u) {
++            const uint64_t first_mtp = nl->u - nm->u;
++            tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [&](const TensorInfo& t) {
++                               return t.name.rfind("blk.", 0) == 0 && std::strtoull(t.name.c_str() + 4, nullptr, 10) >= first_mtp; }),
++                           tensors_.end());
++        }
++        std::vector<TensorInfo> extra;
++        static const std::string fused = ".attn_qkv_gate.weight";
++        for (const TensorInfo& t : tensors_) {
++            if (t.name.size() <= fused.size() || t.name.compare(t.name.size() - fused.size(), fused.size(), fused) != 0)
++                continue;
++            if (!vd || t.shape.size() != 2 || vd->u == 0 || vd->u >= t.shape[1])
++                throw std::runtime_error("GGUF: cannot split " + t.name + " (qwen4exp.ssm.inner_size)");
++            const uint64_t rb = fused_row_bytes(t.type, t.shape[0]);
++            if (rb == 0) throw std::runtime_error("GGUF: cannot split " + t.name + ": unknown row size for its type");
++            const std::string base = t.name.substr(0, t.name.size() - fused.size());
++            const uint64_t n_gate = vd->u, n_qkv = t.shape[1] - n_gate;
++            extra.push_back(TensorInfo{base + ".attn_qkv.weight", {t.shape[0], n_qkv}, t.type, t.offset});
++            extra.push_back(TensorInfo{base + ".attn_gate.weight", {t.shape[0], n_gate}, t.type, t.offset + n_qkv * rb});
++        }
++        if (extra.empty()) return;
++        // the views replace the fused matrix: they cover its bytes exactly once (the payload-overlap checks hold)
++        tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(), [&](const TensorInfo& t) {
++                           return t.name.size() > fused.size() &&
++                                  t.name.compare(t.name.size() - fused.size(), fused.size(), fused) == 0; }),
++                       tensors_.end());
++        for (auto& e : extra) tensors_.push_back(std::move(e));
++    }
++
++    size_t n_file_tensors_ = 0;
+     std::string path_;
+     const uint8_t* base_ = nullptr;
+     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+@@ -668,7 +725,7 @@ private:
+                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
+                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
+                                          "split.tensors.count)");
+-            tensors += g.tensors().size();
++            tensors += g.file_tensor_count();   // qwen4-35b fork: without the qkv/gate views
+         }
+         if (total && tensors != total->u)
+             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
+@@ -907,6 +964,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
+     };
+     for (const Key& k : keys)
+         if (!read_int(k.key, g.*k.field, k.required)) return err;
++    // qwen4-35b fork: an in-file MTP block after the trunk (Unsloth's Qwen4-35B-A3B GGUFs: block_count 41 =
++    // 40 trunk layers + blk.40 nextn).  The trunk is block_count - nextn_predict_layers, as for qwen35moe.
++    g.n_mtp_layers = 0;
++    if (const MetaValue* mtp = f.get(p + "nextn_predict_layers")) {
++        if (!mtp->is_num()) return p + "nextn_predict_layers is not a number";
++        if ((int64_t) mtp->u >= g.n_layers) return p + "nextn_predict_layers is not smaller than " + p + "block_count";
++        g.n_mtp_layers = (int64_t) mtp->u;
++        g.n_layers -= g.n_mtp_layers;
++    }
+ 
+     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
+     if (!read_int("attention.value_length", value_length, false) ||
+@@ -945,7 +1011,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
+     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
+     // block) exactly on the full-attention layers.
+     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
+-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
++        if (v->type != MetaType::ARRAY || v->items.size() != v->count ||
++            (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) (g.n_layers + g.n_mtp_layers)))
+             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+                    " layers";
+         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
+diff --git a/engine/include/strata/core/family_layout.hpp b/engine/include/strata/core/family_layout.hpp
+index 64ba91e12..c3b147db4 100644
+--- a/engine/include/strata/core/family_layout.hpp
++++ b/engine/include/strata/core/family_layout.hpp
+@@ -73,6 +73,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
+         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
+         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+     } else {
++        g.n_mtp_layers = 0;                    // qwen4-35b fork: qwen4exp files may carry an MTP block too (blk.40)
++        num("nextn_predict_layers", g.n_mtp_layers);
+         num("hyper_connection.count", g.hc);
+         num("hyper_connection.low_rank", g.hc_lr);
+         num("attention.indexer.head_count", g.idx_q_heads);
+diff --git a/engine/include/strata/core/geometries/q4_lite.hpp b/engine/include/strata/core/geometries/q4_lite.hpp
+index 210e6d92a..13b0d963f 100644
+--- a/engine/include/strata/core/geometries/q4_lite.hpp
++++ b/engine/include/strata/core/geometries/q4_lite.hpp
+@@ -1,5 +1,5 @@
+ // include/strata/core/geometries/q4_lite.hpp - G1, the 35B-A3B class scaled onto Flash-Next's layer set: hidden 2048, 40 layers, 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256
+-// A synthetic target (phaseA-tests/qwen4/GEOMETRY-MAP.md section 5), not a published model.
++// Was a synthetic target (phaseA-tests/qwen4/GEOMETRY-MAP.md section 5); matches the published Qwen4-35B-A3B (qwen4-35b fork).
+ #pragma once
+ 
+ namespace strata::core {
+@@ -19,6 +19,8 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
+     g.n_expert_used = 8;
+     g.n_ff = 512;
+     g.n_ff_shexp = 512;
++    g.ple_table_rows = 160003584;   // qwen4-35b fork: Qwen4-35B-A3B per_layer_token_embd [128, 160003584]
++    g.n_mtp_layers = 1;             // qwen4-35b fork: Unsloth GGUFs carry blk.40 nextn
+     return g;
+ }();
+ 
+diff --git a/engine/include/strata/core/geometry.hpp b/engine/include/strata/core/geometry.hpp
+index 7d24bf882..c6135a5a8 100644
+--- a/engine/include/strata/core/geometry.hpp
++++ b/engine/include/strata/core/geometry.hpp
+@@ -58,6 +58,7 @@ struct ModelGeometry {
+     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
+     ModelFamily family = ModelFamily::Qwen4Exp;
+     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
++    int64_t ple_table_rows = 320001536;  ///< qwen4-35b fork: rows of per_layer_token_embd (Flash-Next 320001536)
+ 
+     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
+     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
+diff --git a/engine/include/strata/core/mtp.hpp b/engine/include/strata/core/mtp.hpp
+index 0a6b0aaa5..285c7cc99 100644
+--- a/engine/include/strata/core/mtp.hpp
++++ b/engine/include/strata/core/mtp.hpp
+@@ -53,6 +53,8 @@ public:
+     /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
+     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+     bool native_experts() const { return native_experts_; }
++    /// qwen4-35b fork: STRATA_Q4_TRACE - NaN count and |max| of the draft path's buffers (call outside any capture)
++    void debug_dump(const float* ver_R = nullptr, int ver_T = 0) const;
+     int expert_gu_type() const { return expert_layout_.gu_type; }
+     int expert_d_type() const { return expert_layout_.d_type; }
+     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
+@@ -415,6 +417,8 @@ private:
+     float* sh_scratch_ = nullptr;
+     uint16_t* x_bf16_ = nullptr;
+     float* head_logits_ = nullptr;
++    float* q4dbg_ = nullptr;   ///< qwen4-35b fork: pinned copies of the first draft step's hc read (STRATA_Q4_TRACE)
++    int q4dbg_T_ = 0;
+     float* dummy_inj_ = nullptr;
+     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+ 
+diff --git a/engine/include/strata/kernels/ngram.hpp b/engine/include/strata/kernels/ngram.hpp
+index c72a2c5ec..babaae5eb 100644
+--- a/engine/include/strata/kernels/ngram.hpp
++++ b/engine/include/strata/kernels/ngram.hpp
+@@ -48,7 +48,7 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
+ 
+ // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
+ // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
++inline constexpr uint64_t PLE_TABLE_ROWS = (uint64_t) strata::core::kCompiledGeometry.ple_table_rows;   // qwen4-35b fork: per geometry
+ inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
+ inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
+ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index a2f3fe1e3..1436c4099 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -1,3 +1,4 @@
++#include <cmath>
+ // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+ #include "strata/core/mtp.hpp"
+ #include "strata/core/mtp_head_rule.hpp"
+@@ -696,6 +697,68 @@ bool full_head_env() {
+ }
+ }  // namespace
+ 
++
++// qwen4-35b fork: the draft path's buffers as the last round left them (STRATA_Q4_TRACE; outside any graph capture)
++void MtpDrafter::debug_dump(const float* ver_R, int ver_T) const {
++    if (g_ == nullptr) return;
++    cudaDeviceSynchronize();
++    const size_t N = (size_t) g_->n_embd, HC = (size_t) g_->hc;
++    const size_t nv = dhead_ != nullptr ? (size_t) n_dvocab_ : (size_t) n_vocab_;
++    auto stat = [&](const char* what, const float* d, size_t n) {
++        std::vector<float> h(n);
++        if (d == nullptr || n == 0 || cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
++            std::fprintf(stderr, "Q4DUMP %-10s (none)\n", what); (void) cudaGetLastError(); return;
++        }
++        size_t bad = 0; float mx = 0.0f; double sum = 0;
++        for (float v : h) { if (!std::isfinite(v)) ++bad; else { mx = std::max(mx, std::fabs(v)); sum += v; } }
++        std::fprintf(stderr, "Q4DUMP %-10s n=%zu nan/inf=%zu |max|=%g mean=%g first=%g\n", what, n, bad, mx, sum / (double) n, h[0]);
++    };
++    for (int t = 0; t < ver_T; ++t) { char nm[32]; std::snprintf(nm, sizeof nm, "verR[%d]", t); stat(nm, ver_R ? ver_R + (size_t) t * HC * N : nullptr, HC * N); }
++    stat("window_R", window_R_, HC * N);
++    if (q4dbg_ != nullptr && q4dbg_T_ > 0) {
++        const size_t HCN_ = HC * N; const size_t mt = (size_t) max_t_;
++        auto hs = [&](const char* w, const float* h, size_t n) {
++            size_t bad = 0; float mx = 0;
++            for (size_t i = 0; i < n; ++i) { if (!std::isfinite(h[i])) ++bad; else mx = std::max(mx, std::fabs(h[i])); }
++            std::fprintf(stderr, "Q4GRAPH T=%d %-8s n=%zu bad=%zu |max|=%g first=%g\n", q4dbg_T_, w, n, bad, mx, h[0]);
++        };
++        const float* p1 = q4dbg_ + 2 * mt * HCN_;
++        hs("R(in)", q4dbg_, (size_t) q4dbg_T_ * HCN_);
++        hs("h2", q4dbg_ + mt * HCN_, (size_t) q4dbg_T_ * HCN_);
++        hs("rs", p1, (size_t) q4dbg_T_ * HC);
++        hs("inj", p1 + mt * HC, (size_t) q4dbg_T_ * HC);
++        hs("lo", p1 + 2 * mt * HC, (size_t) q4dbg_T_ * g_->hc_lr);
++        hs("mixed", p1 + 2 * mt * HC + mt * g_->hc_lr, (size_t) q4dbg_T_ * N);
++    }
++    stat("Rin", Rin_, HC * N);
++    stat("emb", emb_, N);
++    stat("en", en_, N);
++    stat("e2", e2_, N);
++    stat("hn", hn_, HC * N);
++    stat("h2", h2_, HC * N);
++    const size_t NH = (size_t) g_->n_head, HD = (size_t) g_->head_dim, NKV = (size_t) g_->n_head_kv;
++    stat("xn", xn_, HC * N);
++    stat("lo", lo_, (size_t) g_->hc_lr);
++    stat("rs", rs_, HC);
++    stat("inj", inj_, HC);
++    stat("inj2", inj2_, HC);
++    stat("qfull", qfull_, NH * 2 * HD);
++    stat("qcur", qcur_, NH * HD);
++    stat("kcur", kcur_, NKV * HD);
++    stat("vcur", vcur_, NKV * HD);
++    stat("attn", attn_, NH * HD);
++    stat("bo(attn)", bo_, N);
++    stat("mixed", mixed_, N);
++    stat("logits(rt)", logits_, (size_t) g_->n_expert);
++    stat("w(route)", w_, (size_t) g_->n_expert_used);
++    stat("shared", shared_, N);
++    stat("parts", parts_, (size_t) g_->n_expert_used * N);
++    stat("y(moe)", y_, N);
++    stat("R", R_, HC * N);
++    stat("sample", sample_, N);
++    stat("head", head_logits_, nv);
++}
++
+ bool MtpDrafter::top2_env() {
+     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
+     return on;
+@@ -907,6 +970,12 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
+ 
+ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
+                       const MtpDrafter* shared) {
++    if (q4dbg_ == nullptr && std::getenv("STRATA_Q4_TRACE") != nullptr && g_ != nullptr) {   // qwen4-35b fork
++        const size_t n = (size_t) max_t_ * (size_t) (g_->hc * g_->n_embd) * 2 + (size_t) max_t_ * (size_t) (g_->hc * 4 + g_->hc_lr + g_->n_embd);
++        if (cudaHostAlloc((void**) &q4dbg_, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess) q4dbg_ = nullptr;
++        else std::memset(q4dbg_, 0xff, n * sizeof(float));
++    }
++
+ #if defined(STRATA_GPU_METAL)
+     (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
+     return true;
+@@ -1240,7 +1309,47 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
+                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+             }
+-            q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
++            {   // qwen4-35b fork: STRATA_Q4_TRACE - the attention hc read's input and outputs on uncaptured calls
++                static int q4h = std::getenv("STRATA_Q4_TRACE") ? 3 : 0;
++                cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
++                cudaStreamIsCapturing(cs, &cst);
++                if (q4h > 0 && cst == cudaStreamCaptureStatusNone) {
++                    --q4h;
++                    cudaStreamSynchronize(cs);
++                    auto st = [&](const char* w, const float* d, size_t n) {
++                        std::vector<float> h(n); size_t bad = 0; float mx = 0;
++                        if (cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { std::fprintf(stderr, "Q4HC %s copy failed\n", w); return; }
++                        for (float v : h) { if (!std::isfinite(v)) ++bad; else mx = std::max(mx, std::fabs(v)); }
++                        std::fprintf(stderr, "Q4HC T=%d %-8s n=%zu bad=%zu |max|=%g first=%g\n", T, w, n, bad, mx, h[0]);
++                    };
++                    st("R(in)", R_, (size_t) T * HC * N);
++                    st("w_norm", f32("attn_hyper_connection.hc_norm.weight"), (size_t) HC * N);
++                    fa[0].R = R_;   // unchanged; just to keep the call identical
++                    q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
++                    cudaStreamSynchronize(cs);
++                    st("rs", rs_, (size_t) T * HC);
++                    st("lo", lo_, (size_t) T * g.hc_lr);
++                    st("inj", inj_, (size_t) T * HC);
++                    st("mixed", mixed_, (size_t) T * N);
++                    std::fprintf(stderr, "Q4HC q8_attn=%d qfuse_hc=%d\n", (int) q8_attn, (int) qfuse_hc);
++                } else {
++                    if (q4dbg_ != nullptr && q4dbg_T_ == 0) {   // qwen4-35b fork: recorded into the graph
++                        const size_t HCN_ = (size_t) HC * N;
++                        float* p0 = q4dbg_;
++                        cudaMemcpyAsync(p0, R_, (size_t) T * HCN_ * 4, cudaMemcpyDeviceToHost, cs);
++                        cudaMemcpyAsync(p0 + (size_t) max_t_ * HCN_, h2_, (size_t) T * HCN_ * 4, cudaMemcpyDeviceToHost, cs);
++                        q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
++                        float* p1 = p0 + 2 * (size_t) max_t_ * HCN_;
++                        cudaMemcpyAsync(p1, rs_, (size_t) T * HC * 4, cudaMemcpyDeviceToHost, cs);
++                        cudaMemcpyAsync(p1 + (size_t) max_t_ * HC, inj_, (size_t) T * HC * 4, cudaMemcpyDeviceToHost, cs);
++                        cudaMemcpyAsync(p1 + 2 * (size_t) max_t_ * HC, lo_, (size_t) T * g.hc_lr * 4, cudaMemcpyDeviceToHost, cs);
++                        cudaMemcpyAsync(p1 + 2 * (size_t) max_t_ * HC + (size_t) max_t_ * g.hc_lr, mixed_, (size_t) T * N * 4, cudaMemcpyDeviceToHost, cs);
++                        q4dbg_T_ = T;
++                    } else {
++                        q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
++                    }
++                }
++            }
+         }
+         g_mp.stamp(3, cs);
+         // ---- attention: K/V into the layer's own cache
+@@ -1517,6 +1626,33 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                     (int) nv, T, cs);
++        {   // qwen4-35b fork: STRATA_Q4_TRACE=1 - NaN count and |max| of the draft path's buffers (first calls only)
++            static int q4t = std::getenv("STRATA_Q4_TRACE") ? 4 : 0;
++            cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
++            cudaStreamIsCapturing(cs, &cst);
++            if (q4t > 0 && cst == cudaStreamCaptureStatusNone) {
++                --q4t;
++                cudaStreamSynchronize(cs);
++                auto stat = [&](const char* what, const float* d, size_t n) {
++                    std::vector<float> h(n);
++                    if (d == nullptr || cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
++                        std::fprintf(stderr, "Q4TRACE %s: (no copy)\n", what); return;
++                    }
++                    size_t nan = 0; float mx = 0.0f; double sum = 0;
++                    for (float v : h) { if (!std::isfinite(v)) ++nan; else { mx = std::max(mx, std::fabs(v)); sum += v; } }
++                    std::fprintf(stderr, "Q4TRACE %-10s n=%zu nan/inf=%zu |max|=%g mean=%g\n", what, n, nan, mx, n ? sum / n : 0.0);
++                };
++                stat("Rin", Rin_, (size_t) HC * N);
++                stat("en", en_, (size_t) N);
++                stat("hn", hn_, (size_t) HC * N);
++                stat("e2", e2_, (size_t) N);
++                stat("h2", h2_, (size_t) HC * N);
++                stat("R(final)", R_, (size_t) HC * N);
++                stat("y(moe)", y_, (size_t) N);
++                stat("sample", sample_, (size_t) N);
++                stat("logits", head_logits_, (size_t) nv);
++            }
++        }
+         g_mp.stamp(14, cs);
+         if (coupled_rec_) {
+             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+index e568ac388..6aaba6964 100644
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -5,6 +5,7 @@
+ // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
+ // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
+ // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+@@ -26,7 +27,11 @@ void rdna_gr_init();
+ #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+ namespace {
+ 
+-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
++// qwen4 fork: sizes from the compiled geometry (were Flash Next's 2560 / 320 literals: NaN on q4_lite)
++constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC,
++              LR = strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;
++constexpr int UQ = LR / 32;   // uint4 (8 BF16) loads per lane in the up kernel
++static_assert(HC == 4 && LR % 32 == 0 && (N / 2) % 256 == 0 && N % 16 == 0, "rdna_gr shape");
+ constexpr int H = N / 2;
+ constexpr int TH = 256, WV = TH / 32;
+ constexpr int HQ = H / 8 / 32;
+@@ -35,6 +40,7 @@ constexpr int UB = N / UC;
+ 
+ unsigned* g_gr_bar[64] = {};
+ int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
++int g_gr_grid[64] = {};       // qwen4 fork: the persistent fused read's grid (co-resident blocks)
+ 
+ struct RdnaGr {
+     FusedGrArgs a[kFusedGrMaxT];
+@@ -375,22 +381,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     const int t = threadIdx.x;
+     const int rr = t >> 2, q = t & 3;
+     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+-    uint4 w[10];
+-    uint2 w8[10];
+-    float d8[10];
++    uint4 w[UQ];
++    uint2 w8[UQ];
++    float d8[UQ];
+     if constexpr (Q8) {
+         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
+         const float* su = m.a[0].s_up;
+         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < UQ; ++u) {
+             w8[u] = ntload2(w2 + q + 4 * u);
+             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+         }
+     } else {
+         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
++        for (int u = 0; u < UQ; ++u) w[u] = ntload(w4 + q + 4 * u);
+     }
+     float rv[T], wn = m.a[0].w_norm[i];
+ #pragma unroll
+@@ -430,7 +436,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     for (int k = 0; k < T; ++k) {
+         float a = 0.0f;
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < UQ; ++u) {
+             const int j = (q + 4 * u) * 8;
+             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+@@ -463,6 +469,122 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
+ }
+ 
++// qwen4 fork (2026-12-04): the up read with P column groups per block. The mid step (partials -> rs, lo, int8 lo) runs
++// once per block instead of once per 16 columns, and every group's weights are loaded before it, so a block has P times
++// the bytes in flight. Same arithmetic per column as up_body<T, true, true> (int8 weights + int8 lo): bit-identical.
++template <int T, int P>
++__device__ __forceinline__ void up_a8_multi_body(const RdnaGr& m, const int bx) {
++    __shared__ __align__(16) uint32_t loq[T][LR / 4];
++    __shared__ float lod[T][LR / 32];
++    __shared__ __align__(16) float lo[T][LR];
++    __shared__ float rs[T][HC];
++    __shared__ float g[T][HC][UC];
++    const int t = threadIdx.x;
++    const int rr = t >> 2, q = t & 3;
++    const int c = rr / UC, dd = rr - c * UC;
++    const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
++    const float* su = m.a[0].s_up;
++    uint2 w8[P][UQ];
++    float d8[P][UQ];
++    float rv[P][T], wn[P];
++#pragma unroll
++    for (int p = 0; p < P; ++p) {
++        const int d = (bx * P + p) * UC + dd, i = c * N + d;
++        const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
++#pragma unroll
++        for (int u = 0; u < UQ; ++u) {
++            w8[p][u] = ntload2(w2 + q + 4 * u);
++            d8[p][u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
++        }
++        wn[p] = m.a[0].w_norm[i];
++#pragma unroll
++        for (int k = 0; k < T; ++k) rv[p][k] = m.a[k].R[i];
++    }
++    if (t < T * HC) {
++        const int k = t / HC, cs = t - k * HC;
++        const float s = m.ss[k * 2 * HC + 2 * cs] + m.ss[k * 2 * HC + 2 * cs + 1];
++        rs[k][cs] = rsqrtf(s / (float) N + m.a[k].eps);
++        if (bx == 0) m.a[k].rs[cs] = rs[k][cs];
++    }
++    __syncthreads();
++    for (int idx = t; idx < T * PR; idx += TH) {
++        const int k = idx / PR, j = idx - k * PR;
++        const float* pp = m.part + (size_t) k * 2 * HC * PR + j;
++        float s = 0.0f;
++#pragma unroll
++        for (int cc = 0; cc < HC; ++cc) s = fmaf(rs[k][cc], pp[(2 * cc) * PR] + pp[(2 * cc + 1) * PR], s);
++        if (j < LR) {
++            const float x = s / (float) HC;
++            lo[k][j] = x / (1.0f + __expf(-x));
++            if (bx == 0) m.a[k].lo[j] = lo[k][j];
++        } else if (bx == 0 && m.a[0].w_inject != nullptr) {
++            m.a[k].inject_out[j - LR] = s;
++        }
++    }
++    __syncthreads();
++    for (int idx = t; idx < T * (LR / 4); idx += TH) {
++        const int k = idx / (LR / 4), f = idx - k * (LR / 4);
++        const float4 v = *reinterpret_cast<const float4*>(&lo[k][4 * f]);
++        quant4(v, &loq[k][f], &lod[k][f >> 3], (f & 7) == 0);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int p = 0; p < P; ++p) {
++        const int bxp = bx * P + p, d = bxp * UC + dd, i = c * N + d;
++        float acc[T];
++#pragma unroll
++        for (int k = 0; k < T; ++k) {
++            float a = 0.0f;
++#pragma unroll
++            for (int u = 0; u < UQ; ++u) {
++                const int j = (q + 4 * u) * 8;
++                a = fmaf(d8[p][u] * lod[k][j >> 5], (float) dot8i(w8[p][u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
++            }
++            a += __shfl_xor_sync(0xffffffffu, a, 1);
++            a += __shfl_xor_sync(0xffffffffu, a, 2);
++            acc[k] = a;
++        }
++        if (q == 0) {
++#pragma unroll
++            for (int k = 0; k < T; ++k) {
++                const FusedGrArgs& a = m.a[k];
++                float r = rv[p][k];
++                if (a.apply) {
++                    r = fmaf(a.bo_prev[d], 2.0f * sigm(a.inj_prev[c] / (float) HC), r);
++                    a.R_out[i] = r;
++                }
++                g[k][c][dd] = r * wn[p] * rs[k][c] * sigm(acc[k]);
++            }
++        }
++        __syncthreads();
++        if (t < T * UC) {
++            const int k = t / UC, col = t - k * UC;
++            float s = 0.0f;
++#pragma unroll
++            for (int cc = 0; cc < HC; ++cc) s += g[k][cc][col];
++            m.a[k].mixed[bxp * UC + col] = s / (float) HC;
++        }
++        if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bxp * UC);
++        __syncthreads();   // g is reused by the next group
++    }
++}
++
++template <int T, int P>
++__global__ void __launch_bounds__(TH) rdna_gr_up_a8_multi(RdnaGr m) {
++    up_a8_multi_body<T, P>(m, blockIdx.x);
++}
++
++// STRATA_RDNA_GR_UP_P = 2 / 4 / 8: column groups per up block (default 1 = the original kernel);
++// STRATA_RDNA_GR_RW = 1 / 4: rows per wave in the int8 down kernel (default 2)
++inline int rdna_up_p() {
++    static const int p = [] { const char* v = std::getenv("STRATA_RDNA_GR_UP_P"); const int x = v ? std::atoi(v) : 1; return (x == 2 || x == 4 || x == 8) ? x : 1; }();
++    return p;
++}
++inline int rdna_rw() {
++    static const int r = [] { const char* v = std::getenv("STRATA_RDNA_GR_RW"); const int x = v ? std::atoi(v) : 2; return (x == 1 || x == 4) ? x : 2; }();
++    return r;
++}
++
+ template <int T, bool Q8 = false, bool A8 = false>
+ __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
+     up_body<T, Q8, A8>(m, blockIdx.x);
+@@ -501,10 +623,17 @@ template <int T>
+ __global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
+     constexpr int NBX = LR / (2 * WV) + 1;
+     const uint64_t t0 = (uint64_t) wall_clock64();
+-    const int b = (int) blockIdx.x;
+-    down_a8_body<T, 2>(m, b % NBX, b / NBX);
++    // qwen4 fork: persistent - a grid smaller than the tile count loops over the tiles (the 7900 XT co-resides 84
++    // blocks, the read has 136 down tiles and 128 up tiles), so the read is one launch on every card
++    for (int b = (int) blockIdx.x; b < NBX * 2 * HC; b += (int) gridDim.x) {
++        down_a8_body<T, 2>(m, b % NBX, b / NBX);
++        __syncthreads();
++    }
+     if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
+-    if (b < UB) up_body<T, true, true>(m, b);
++    for (int b = (int) blockIdx.x; b < UB; b += (int) gridDim.x) {
++        up_body<T, true, true>(m, b);
++        __syncthreads();
++    }
+ }
+ 
+ // The fused read is asked for with STRATA_GR_FUSED=1 only (any other value, 0 included, leaves it off and allocates nothing).
+@@ -533,16 +662,28 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
+                 constexpr bool kWin = false;
+ #endif
+                 const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
+-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
++                g_gr_grid[dev] = plan.can_fuse_fixed ? kFusedBlocks : plan.safe_blocks;
++                g_gr_can_fuse[dev] = g_gr_grid[dev] >= 8 ? 2 : 1;
++                std::fprintf(stderr, "strata rdna_gr: fused read %s, %d co-resident blocks of %d tiles (%d CUs x %d blocks/CU)\n",
++                             g_gr_can_fuse[dev] == 2 ? "ON (persistent)" : "off", g_gr_grid[dev], kFusedBlocks, cus, per);
+             }
+             if (g_gr_can_fuse[dev] == 2) {
+-                rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
++                rdna_gr_fused<T><<<g_gr_grid[dev], TH, 0, st>>>(m);
+                 return;
+             }
+         }
+-        rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
++        switch (rdna_rw()) {
++            case 1: rdna_gr_down_a8<T, 1><<<dim3(LR / (1 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++            case 4: rdna_gr_down_a8<T, 4><<<dim3(LR / (4 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++            default: rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m); break;
++        }
+         if (sb) gpu_stamp(sb, si + 1, st);
+-        rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
++        switch (rdna_up_p()) {
++            case 2: rdna_gr_up_a8_multi<T, 2><<<UB / 2, TH, 0, st>>>(m); break;
++            case 4: rdna_gr_up_a8_multi<T, 4><<<UB / 4, TH, 0, st>>>(m); break;
++            case 8: rdna_gr_up_a8_multi<T, 8><<<UB / 8, TH, 0, st>>>(m); break;
++            default: rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m); break;
++        }
+         return;
+     }
+     rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index cb4752323..df29cb471 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -25130,9 +25130,22 @@ int main(int argc, char** argv) {
+                 return true;
+             }
+ #endif
+-            return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
++            const bool ok_ = mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
+                                   nullptr, gated_proposal ? &generation : nullptr);
++            {   // qwen4-35b fork: STRATA_Q4_TRACE=1 prints the first rounds' verified tokens and the next drafts
++                static int trace_n = std::getenv("STRATA_Q4_TRACE") ? 10 : 0;
++                if (trace_n > 0) {
++                    --trace_n;
++                    std::fprintf(stderr, "Q4TRACE p=%lld a=%d T=%d verified:", (long long) p, a_, T_);
++                    for (int i = 0; i < T_ && i < (int) outv.size(); ++i) std::fprintf(stderr, " %d", outv[(size_t) i]);
++                    std::fprintf(stderr, " | drafts:");
++                    for (int i = 0; i < T_ && i < (int) drafts.size(); ++i) std::fprintf(stderr, " %d", drafts[(size_t) i]);
++                    std::fprintf(stderr, "\n");
++                }
++            }
++            return ok_;
+         };
++        struct Q4Dump { strata::core::MtpDrafter* m; const float* vr; int t; bool on; ~Q4Dump() { if (on && m) m->debug_dump(vr, t); } } q4dump_{&mtp, ver.final_R_all(), o.spec, use_mtp && std::getenv("STRATA_Q4_TRACE") != nullptr};   // qwen4-35b fork
+         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+         while ((int64_t) produced.size() < max_new) {
+             const Clock::time_point t0 = Clock::now();
+diff --git a/terminal/tools/iq_pack.py b/terminal/tools/iq_pack.py
+index 18a1983cf..bfafac2bb 100644
+--- a/terminal/tools/iq_pack.py
++++ b/terminal/tools/iq_pack.py
+@@ -95,6 +95,20 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
+ KIND = {"BF16": "4", "F16": "5", "F32": "2"}
+ 
+ 
++def mtp_first_block(md: dict):
++    """qwen4-35b fork: the first in-file MTP block (Qwen4-35B-A3B: blk.40), or None. The engine runs the trunk only."""
++    arch = md.get("general.architecture", "")
++    n, m = md.get(arch + ".block_count"), md.get(arch + ".nextn_predict_layers")
++    return int(n) - int(m) if arch == "qwen4exp" and n and m else None
++
++
++def is_mtp_block(name: str, first) -> bool:
++    return first is not None and name.startswith("blk.") and int(name.split(".")[1]) >= first
++
++
++FUSED_DOWN_INJECT = ("hc_attn_down_inject.weight", "hc_ffn_down_inject.weight")
++
++
+ def form_of(name: str):
+     return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
+ 
+@@ -280,8 +294,17 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
+     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+     todo, problems = [], []
++    first_mtp = mtp_first_block(model.files[0].metadata)
+     for name, (g, t, mm, p) in model.where.items():
+-        if is_expert(t.name) or t.name in NOT_IN_PACK:
++        if is_expert(t.name) or t.name in NOT_IN_PACK or is_mtp_block(t.name, first_mtp):
++            continue
++        if name.endswith(FUSED_DOWN_INJECT) or name.endswith(".ssm_beta_alpha.weight"):
++            todo.append((name, g, t, mm, p, "split"))   # qwen4-35b fork: split into the engine's BF16 pair below
++            continue
++        if name.endswith(".attn_qkv_gate.weight"):
++            # qwen4-35b fork: the engine serves both halves of a quantized fused matrix from the GGUF; a float one
++            # (UD-Q8_K_XL keeps it BF16) is split into two BF16 tensors in the pack instead (exact for BF16)
++            todo.append((name, g, t, mm, p, "split" if t.type_name in FLOAT else "split_native"))
+             continue
+         if len(t.shape) > 3:
+             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
+@@ -310,6 +333,56 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+             ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+             # Use zero for an absent third dimension, as for absent ne1.
+             ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
++            if native == "split_native":
++                # qwen4-35b fork: [attn_qkv rows | attn_gate rows], the gate = the last ssm.inner_size rows (llama.cpp
++                # create_merged).  The engine's GGUF reader lists the halves as views of the fused matrix
++                # (gguf_reader.hpp split_fused_qwen4), so the pack only names them, shape-only like any native row.
++                n_gate = int(model.files[0].metadata["qwen4exp.ssm.inner_size"])
++                for part, rows_n in ((name.replace(".attn_qkv_gate.", ".attn_qkv."), ne1 - n_gate),
++                                     (name.replace(".attn_qkv_gate.", ".attn_gate."), n_gate)):
++                    served += 1
++                    rows.append([part, "0", "0", "0", "0", "0", "0", str(ne0), str(rows_n), "0", "8", "0", "32"]
++                                + ["0"] * 7)
++                continue
++            if native == "split":
++                # qwen4-35b fork: Qwen4 GGUFs fuse [hc_down rows | hc_inject rows] into one matrix (llama.cpp
++                # qwen4exp.cpp build_hc_mix: n_lo = ne1 - hc rows, then hc rows, both scaled 1/hc like the unfused
++                # pair), and [ssm_beta rows | ssm_alpha rows] (build_layer_attn_linear: beta first, num_v_heads each).
++                # The engine reads Flash-Next's separate BF16 tensors, so write those.
++                hc = int(model.files[0].metadata["qwen4exp.hyper_connection.count"])
++                raw = tensor_bytes(mm, g, t)
++                vals = dequantize(raw, t.type_name).reshape(ne1, ne0)
++                if not np.isfinite(vals).all():
++                    print(f"{name}: non-finite weights"); fo.close(); (out / "dense.bin.tmp").unlink(missing_ok=True); return 1
++                from _paths import gguf_lib
++                gq = gguf_lib()
++                if name.endswith(".ssm_beta_alpha.weight"):
++                    nv = int(model.files[0].metadata["qwen4exp.ssm.time_step_rank"])
++                    if ne1 != 2 * nv:
++                        print(f"{name}: {ne1} rows, expected 2 x ssm.time_step_rank = {2 * nv}"); fo.close()
++                        (out / "dense.bin.tmp").unlink(missing_ok=True); return 1
++                    parts = ((name.replace(".ssm_beta_alpha.", ".ssm_beta."), vals[:nv]),
++                             (name.replace(".ssm_beta_alpha.", ".ssm_alpha."), vals[nv:]))
++                elif name.endswith(".attn_qkv_gate.weight"):
++                    n_gate = int(model.files[0].metadata["qwen4exp.ssm.inner_size"])
++                    parts = ((name.replace(".attn_qkv_gate.", ".attn_qkv."), vals[:ne1 - n_gate]),
++                             (name.replace(".attn_qkv_gate.", ".attn_gate."), vals[ne1 - n_gate:]))
++                else:
++                    parts = ((name.replace("_down_inject", "_down"), vals[:ne1 - hc]),
++                             (name.replace("_down_inject", "_inject"), vals[ne1 - hc:]))
++                for part, sub in parts:
++                    data = gq.quants.quantize(np.ascontiguousarray(sub), gq.GGMLQuantizationType.BF16).tobytes()
++                    records.append({"name": part, "shard": p.name, "src_type": t.type_name, "dst_type": "BF16",
++                                    "method": "split from %s rows, dequantize->bf16 --compat-bf16 (qwen4-35b fork)" % name, "exact": False, "max_abs_err": float(np.abs(sub - (np.frombuffer(data, np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(sub.shape)).max()),
++                                    "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()})
++                    converted.append({"name": part, "source_type": t.type_name, "bytes": len(data)})
++                    rows.append([part, "0", KIND["BF16"], str(at), str(len(data)), "0", str(len(data)), str(ne0),
++                                 str(sub.shape[0]), "0", "0", "0", "1"] + ["0"] * 7)
++                    fo.write(data)
++                    pad = (-len(data)) % ALIGN
++                    fo.write(b"\0" * pad)
++                    at += len(data) + pad
++                continue
+             if native:
+                 served += 1
+                 rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+@@ -452,6 +525,9 @@ def expert_layout(model: Model, src: pathlib.Path):
+         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
+     # Enumerate routing blocks after the dense prefix.
+     blocks = sorted({int(n.split(".")[1]) for n in exps})
++    first_mtp = mtp_first_block(model.files[0].metadata)
++    if first_mtp is not None:
++        blocks = [b for b in blocks if b < first_mtp]   # qwen4-35b fork: the trunk's experts only
+     block_base = blocks[0]
+     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
+     noun = "layer" if block_base == 0 else "block"
+diff --git a/terminal/tools/strata_tokenizer.py b/terminal/tools/strata_tokenizer.py
+index 2feb7e5c1..310de25bf 100644
+--- a/terminal/tools/strata_tokenizer.py
++++ b/terminal/tools/strata_tokenizer.py
+@@ -156,6 +156,8 @@ def pre_tokenizer_kind(pre) -> str | None:
+     p = "qwen35" if pre is None or pre == "" else str(pre)
+     if p == "qwen35":
+         return "qwen35"
++    if p == "qwen4":   # qwen4-35b fork: llama.cpp maps qwen4 to the qwen35 rule with ignore_merges (tiktoken vocab)
++        return "qwen35"
+     if p == "qwen2":
+         return "qwen2"
+     if p == "ling32":
+@@ -176,7 +178,7 @@ class Tokenizer:
+         if normalizer not in (None, "", "nfc"):
+             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
+         self.nfc = normalizer == "nfc"
+-        self.ignore_merges = pre in O200K_PRES
++        self.ignore_merges = pre in O200K_PRES or pre == "qwen4"   # qwen4-35b fork: as llama.cpp's tokenizer_pre == "qwen4"
+         if pre_tokenizer_kind(pre) is None:
+             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
+             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
+diff --git a/terminal/tools/mtp_rt_qwen4.py b/terminal/tools/mtp_rt_qwen4.py
+new file mode 100644
+index 000000000..778c7ca03
+--- /dev/null
++++ b/terminal/tools/mtp_rt_qwen4.py
+@@ -0,0 +1,168 @@
++"""tools/mtp_rt_qwen4.py (qwen4-35b fork) - the MTP draft layer's runtime files (rt/) from a Qwen4 GGUF's in-file
++MTP block (Unsloth Qwen4-35B-A3B: blk.40, `nextn_predict_layers` = 1), for the engine's MtpDrafter (--mtp DIR).
++
++tools/mtp_rt.py builds the same folder for Flash-Next from a separate MTP GGUF with Hugging Face names (mtp.*). Here
++the block comes in llama.cpp's qwen4exp layout and is mapped back:
++
++    nextn.eh_proj [2H in -> H]          -> fc_embedding = columns [0, H), fc_hidden = columns [H, 2H)
++                                           (llama.cpp: eh_proj([enorm(e) ; hnorm(h)_s]); converter: cat(fc_emb, fc_hid))
++    nextn.enorm / nextn.hnorm           -> pre_fc_norm_embedding / pre_fc_norm_hidden  (+1 or not: --mtp-norm-plus1)
++    nextn.hc_head_{norm,down,up}        -> hyper_connection_mixer.{hc_norm,input_mix_weight_down,input_mix_weight_up}
++    hc_{attn,ffn}_down_inject [rows]    -> *_hyper_connection.input_mix_weight_down (first rows) + block_inject_weight (last hc)
++    hc_{attn,ffn}_up / _norm            -> *_hyper_connection.input_mix_weight_up / hc_norm
++    attn_q/k/v/output, attn_q/k_norm    -> self_attn.q_proj/k_proj/v_proj/o_proj, q_norm/k_norm
++    indexer.q_proj + k_proj             -> self_attn.indexer.index_qk_proj (q rows then k rows, as the converter split it)
++    indexer.q_norm / k_norm             -> self_attn.indexer.q_layernorm / k_layernorm
++    ffn_gate_inp / ffn_gate_inp_shexp   -> mlp.gate / mlp.shared_expert_gate
++    ffn_{gate,up,down}_shexp            -> mlp.shared_expert.{gate,up,down}_proj
++    ffn_{gate,up,down}_exps             -> experts.bin (native GGUF blocks: [gate rows | up rows | down rows] per expert)
++
++Norms: rt/ holds the multiplier the kernels apply (GemmaRMSNorm's 1 + w).  llama.cpp's converter already added the 1 to
++every `*norm.weight` (q/k norms, hc norms, the head mixer's) and to the indexer norms, so those are copied; it did NOT
++add it to pre_fc_norm_embedding / pre_fc_norm_hidden (enorm / hnorm), so --enorm-plus1 decides those (A/B by acceptance).
++
++    python tools/mtp_rt_qwen4.py --gguf Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf --out rt [--enorm-plus1]
++"""
++from __future__ import annotations
++
++import argparse
++import sys
++from pathlib import Path
++
++import numpy as np
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from _paths import gguf_lib  # noqa: E402
++gguf = gguf_lib()
++from mtp_rt import q8_0  # noqa: E402  (ggml's reference Q8_0 rounding)
++
++Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
++      "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
++      "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
++
++
++def values(t) -> np.ndarray:
++    """A tensor's values as float32, shaped (rows, cols) = (ne1, ne0) for 2-D tensors, flat for 1-D."""
++    tt = gguf.GGMLQuantizationType(int(t.tensor_type))
++    if tt == gguf.GGMLQuantizationType.F32:
++        a = np.asarray(t.data, dtype=np.float32)
++    elif tt == gguf.GGMLQuantizationType.BF16:
++        a = (np.asarray(t.data).view(np.uint16).astype(np.uint32) << 16).view(np.float32)
++    elif tt == gguf.GGMLQuantizationType.F16:
++        a = np.asarray(t.data).view(np.float16).astype(np.float32)
++    else:
++        a = gguf.quants.dequantize(np.asarray(t.data), tt).astype(np.float32)
++    shape = [int(x) for x in t.shape]
++    return a.reshape(-1) if len(shape) == 1 else a.reshape(shape[1], shape[0])
++
++
++def bf16(a: np.ndarray) -> bytes:
++    return gguf.quants.quantize(np.ascontiguousarray(a, dtype=np.float32), gguf.GGMLQuantizationType.BF16).tobytes()
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--gguf", required=True, help="the model's shard holding the MTP block (shard 1)")
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--enorm-plus1", action="store_true", help="add 1 to enorm/hnorm (Gemma style; see the header)")
++    ap.add_argument("--experts-q8", action="store_true", help="re-encode the experts as Q8_0 (from their stored type)")
++    a = ap.parse_args()
++    r = gguf.GGUFReader(a.gguf)
++    def meta(key):
++        return r.fields[key].contents()
++    arch = meta("general.architecture")
++    if arch != "qwen4exp":
++        print(f"architecture is {arch}, expected qwen4exp"); return 1
++    n_blk, n_mtp = int(meta("qwen4exp.block_count")), int(meta("qwen4exp.nextn_predict_layers"))
++    if n_mtp != 1:
++        print(f"nextn_predict_layers = {n_mtp}; the drafter takes one block"); return 1
++    hc = int(meta("qwen4exp.hyper_connection.count"))
++    H = int(meta("qwen4exp.embedding_length"))
++    b = f"blk.{n_blk - 1}."
++    T = {t.name[len(b):]: t for t in r.tensors if t.name.startswith(b)}
++    out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
++
++    # ---- experts: native GGUF blocks, [gate rows | up rows | down rows] per expert (NativeExpertLayout)
++    g_t, u_t, d_t = T["ffn_gate_exps.weight"], T["ffn_up_exps.weight"], T["ffn_down_exps.weight"]
++    if int(g_t.tensor_type) != int(u_t.tensor_type):
++        print("gate and up experts differ in type; the layout takes one gate/up type"); return 1
++    g, u, d = np.asarray(g_t.data), np.asarray(u_t.data), np.asarray(d_t.data)   # (NE, rows, row_bytes)
++    NE, FF = int(g_t.shape[2]), int(g_t.shape[1])
++    gu_type, d_type = int(g_t.tensor_type), int(d_t.tensor_type)
++    if a.experts_q8:
++        def requant(t, arr):
++            tt = gguf.GGMLQuantizationType(int(t.tensor_type))
++            v = gguf.quants.dequantize(arr, tt).astype(np.float32)              # (NE, rows, cols)
++            return np.frombuffer(q8_0(v.reshape(-1, v.shape[-1])), np.uint8).reshape(v.shape[0], v.shape[1], -1)
++        g, u, d = requant(g_t, g), requant(u_t, u), requant(d_t, d)
++        gu_type = d_type = int(gguf.GGMLQuantizationType.Q8_0)
++    with open(out / "experts.bin", "wb") as f:
++        for e in range(NE):
++            f.write(np.ascontiguousarray(g[e]).tobytes() + np.ascontiguousarray(u[e]).tobytes() + np.ascontiguousarray(d[e]).tobytes())
++    blob = (g[0].nbytes + u[0].nbytes + d[0].nbytes)
++    (out / "experts.txt").write_text(f"format native\ngu_type {gu_type}\nd_type {d_type}\n"
++                                     f"n_expert {NE}\nn_embd {H}\nn_ff {FF}\nblob_bytes {blob}\n", encoding="utf-8")
++
++    # ---- dense tensors, in tools/mtp_rt.py's order and naming
++    eh = values(T["nextn.eh_proj.weight"])                                  # (H out, 2H in)
++    di_a, di_f = values(T["hc_attn_down_inject.weight"]), values(T["hc_ffn_down_inject.weight"])   # (lr + hc, hc*H)
++    plus = 1.0 if a.enorm_plus1 else 0.0
++    dense = [
++        ("fc_embedding.weight", eh[:, :H]),
++        ("fc_hidden.weight", eh[:, H:]),
++        ("hyper_connection_mixer.hc_norm.weight", values(T["nextn.hc_head_norm.weight"])),
++        ("hyper_connection_mixer.input_mix_weight_down.weight", values(T["nextn.hc_head_down.weight"])),
++        ("hyper_connection_mixer.input_mix_weight_up.weight", values(T["nextn.hc_head_up.weight"])),
++        ("attn_hyper_connection.block_inject_weight.weight", di_a[-hc:]),
++        ("attn_hyper_connection.hc_norm.weight", values(T["hc_attn_norm.weight"])),
++        ("attn_hyper_connection.input_mix_weight_down.weight", di_a[:-hc]),
++        ("attn_hyper_connection.input_mix_weight_up.weight", values(T["hc_attn_up.weight"])),
++        ("mlp.gate.weight", values(T["ffn_gate_inp.weight"])),
++        ("mlp.shared_expert.down_proj.weight", values(T["ffn_down_shexp.weight"])),
++        ("mlp.shared_expert.gate_proj.weight", values(T["ffn_gate_shexp.weight"])),
++        ("mlp.shared_expert.up_proj.weight", values(T["ffn_up_shexp.weight"])),
++        ("mlp.shared_expert_gate.weight", values(T["ffn_gate_inp_shexp.weight"]).reshape(1, -1)),
++        ("mlp_hyper_connection.block_inject_weight.weight", di_f[-hc:]),
++        ("mlp_hyper_connection.hc_norm.weight", values(T["hc_ffn_norm.weight"])),
++        ("mlp_hyper_connection.input_mix_weight_down.weight", di_f[:-hc]),
++        ("mlp_hyper_connection.input_mix_weight_up.weight", values(T["hc_ffn_up.weight"])),
++        ("self_attn.indexer.index_qk_proj.weight",
++         np.concatenate([values(T["indexer.q_proj.weight"]), values(T["indexer.k_proj.weight"])], axis=0)),
++        ("self_attn.indexer.k_layernorm.weight", values(T["indexer.k_norm.weight"])),
++        ("self_attn.indexer.q_layernorm.weight", values(T["indexer.q_norm.weight"])),
++        ("self_attn.k_norm.weight", values(T["attn_k_norm.weight"])),
++        ("self_attn.k_proj.weight", values(T["attn_k.weight"])),
++        ("self_attn.o_proj.weight", values(T["attn_output.weight"])),
++        ("self_attn.q_norm.weight", values(T["attn_q_norm.weight"])),
++        ("self_attn.q_proj.weight", values(T["attn_q.weight"])),
++        ("self_attn.v_proj.weight", values(T["attn_v.weight"])),
++        ("pre_fc_norm_embedding.weight", values(T["nextn.enorm.weight"]) + plus),
++        ("pre_fc_norm_hidden.weight", values(T["nextn.hnorm.weight"]) + plus),
++    ]
++    lines, off = [], 0
++    with open(out / "dense.bin", "wb") as f:
++        for name, arr in dense:
++            if not np.isfinite(arr).all():
++                print(f"{name}: non-finite values"); return 1
++            if arr.ndim == 1:                                       # norms: the multiplier, already 1 + w (see above)
++                raw, kind, rows, cols = arr.astype(np.float32).tobytes(), "f32", 1, arr.size
++            elif name in Q8:
++                raw, kind, (rows, cols) = q8_0(arr.astype(np.float32)), "q8_0", arr.shape
++            else:
++                raw, kind, (rows, cols) = bf16(arr), "bf16", arr.shape
++            pad = (-off) % 256
++            f.write(b"\0" * pad); off += pad
++            f.write(raw)
++            lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
++            off += len(raw)
++    (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
++    print(f"experts.bin {NE} x {blob} B [native {gguf.GGMLQuantizationType(int(g_t.tensor_type)).name}/"
++          f"{gguf.GGMLQuantizationType(int(d_t.tensor_type)).name}], dense.bin {off} B, {len(lines)} tensors, "
++          f"enorm/hnorm {'+1' if a.enorm_plus1 else 'as stored'} -> {out}")
++    for l in lines:
++        print("  " + l)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
